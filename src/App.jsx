@@ -4,7 +4,7 @@ function App() {
   
   return (
     <>
-      <h1>Google Calendar App</h1>
+      <h1>Google Calendar App!</h1>
     </>
   )
 }
