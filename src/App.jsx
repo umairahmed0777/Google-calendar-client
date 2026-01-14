@@ -20,10 +20,19 @@ function App() {
     startTime: '',
     endDate: '',
     endTime: '',
+    // Recurrence fields
+    isRecurring: false,
+    recurrenceFrequency: 'daily',
+    recurrenceInterval: 1,
+    recurrenceDaysOfWeek: [],
+    recurrenceEndType: 'never', // 'never', 'count', 'date'
+    recurrenceCount: 1,
+    recurrenceEndDate: '',
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [deleteConfirm, setDeleteConfirm] = useState(null); // { eventId, event, isRecurring }
   const [currentWeekStart, setCurrentWeekStart] = useState(() => {
     // Initialize to start of current week (Monday)
     const today = new Date();
@@ -234,11 +243,27 @@ function App() {
   };
 
   const handleInputChange = (e) => {
-    const { name, value } = e.target;
+    const { name, value, type, checked } = e.target;
     setFormData((prev) => ({
       ...prev,
-      [name]: value,
+      [name]: type === 'checkbox' ? checked : value,
     }));
+  };
+
+  const handleDayOfWeekToggle = (day) => {
+    setFormData((prev) => {
+      const days = [...prev.recurrenceDaysOfWeek];
+      const dayIndex = days.indexOf(day.toString());
+      if (dayIndex > -1) {
+        days.splice(dayIndex, 1);
+      } else {
+        days.push(day.toString());
+      }
+      return {
+        ...prev,
+        recurrenceDaysOfWeek: days,
+      };
+    });
   };
 
   const resetForm = () => {
@@ -250,6 +275,14 @@ function App() {
       startTime: '',
       endDate: '',
       endTime: '',
+      // Recurrence fields
+      isRecurring: false,
+      recurrenceFrequency: 'daily',
+      recurrenceInterval: 1,
+      recurrenceDaysOfWeek: [],
+      recurrenceEndType: 'never',
+      recurrenceCount: 1,
+      recurrenceEndDate: '',
     });
     setEditingEvent(null);
   };
@@ -257,6 +290,34 @@ function App() {
   const fillFormFromEvent = (event) => {
     const startDate = new Date(event.start);
     const endDate = new Date(event.end);
+    
+    // Parse recurrence if present
+    let recurrenceData = {
+      isRecurring: false,
+      recurrenceFrequency: 'daily',
+      recurrenceInterval: 1,
+      recurrenceDaysOfWeek: [],
+      recurrenceEndType: 'never',
+      recurrenceCount: 1,
+      recurrenceEndDate: '',
+    };
+
+    if (event.recurrence) {
+      recurrenceData.isRecurring = true;
+      recurrenceData.recurrenceFrequency = event.recurrence.frequency || 'daily';
+      recurrenceData.recurrenceInterval = event.recurrence.interval || 1;
+      recurrenceData.recurrenceDaysOfWeek = event.recurrence.daysOfWeek || [];
+      
+      if (event.recurrence.count) {
+        recurrenceData.recurrenceEndType = 'count';
+        recurrenceData.recurrenceCount = event.recurrence.count;
+      } else if (event.recurrence.endDate) {
+        recurrenceData.recurrenceEndType = 'date';
+        recurrenceData.recurrenceEndDate = new Date(event.recurrence.endDate).toISOString().split('T')[0];
+      } else {
+        recurrenceData.recurrenceEndType = 'never';
+      }
+    }
     
     setFormData({
       title: event.title || '',
@@ -266,6 +327,7 @@ function App() {
       startTime: startDate.toTimeString().slice(0, 5),
       endDate: endDate.toISOString().split('T')[0],
       endTime: endDate.toTimeString().slice(0, 5),
+      ...recurrenceData,
     });
     setEditingEvent(event);
     setActiveTab('create');
@@ -330,6 +392,29 @@ function App() {
         start: startDateTime.toISOString(),
         end: endDateTime.toISOString(),
       };
+
+      // Add recurrence if enabled
+      if (formData.isRecurring) {
+        const recurrence = {
+          frequency: formData.recurrenceFrequency,
+          interval: parseInt(formData.recurrenceInterval, 10) || 1,
+          startDate: startDateTime,
+        };
+
+        // Add days of week for weekly recurrence
+        if (formData.recurrenceFrequency === 'weekly' && formData.recurrenceDaysOfWeek.length > 0) {
+          recurrence.daysOfWeek = formData.recurrenceDaysOfWeek.map(day => parseInt(day, 10));
+        }
+
+        // Add end condition
+        if (formData.recurrenceEndType === 'count') {
+          recurrence.count = parseInt(formData.recurrenceCount, 10) || 1;
+        } else if (formData.recurrenceEndType === 'date' && formData.recurrenceEndDate) {
+          recurrence.endDate = new Date(formData.recurrenceEndDate).toISOString();
+        }
+
+        eventData.recurrence = recurrence;
+      }
 
       let response;
       if (editingEvent) {
@@ -401,14 +486,35 @@ function App() {
     }
   };
 
-  const handleDeleteEvent = async (eventId) => {
-    if (!window.confirm('Are you sure you want to delete this event?')) {
-      return;
-    }
+  const handleDeleteClick = (eventId, event = null) => {
+    // Check if this is a recurring event
+    const hasRecurrence = event?.recurrence !== null && event?.recurrence !== undefined;
+    const hasRecurringEventId = event?.recurringEventId !== null && event?.recurringEventId !== undefined && event?.recurringEventId !== '';
+    const hasSeriesMasterId = event?.seriesMasterId !== null && event?.seriesMasterId !== undefined && event?.seriesMasterId !== '';
+    
+    const isRecurring = hasRecurrence || hasRecurringEventId || hasSeriesMasterId;
+    
+    // Show custom confirmation modal
+    setDeleteConfirm({
+      eventId,
+      event,
+      isRecurring,
+    });
+  };
+
+  const handleDeleteCancel = () => {
+    setDeleteConfirm(null);
+  };
+
+  const handleDeleteConfirm = async () => {
+    if (!deleteConfirm) return;
+
+    const { eventId, isRecurring } = deleteConfirm;
 
     try {
       setLoading(true);
       setError(null);
+      setDeleteConfirm(null); // Close modal
 
       const { data } = await axios.delete(
         `${API_BASE_URL}/api/calendar/events/${eventId}`,
@@ -421,7 +527,9 @@ function App() {
       );
 
       if (data.success) {
-        setSuccess('Event deleted successfully!');
+        setSuccess(isRecurring 
+          ? 'Recurring series deleted successfully!'
+          : 'Event deleted successfully!');
         await loadEvents();
         setTimeout(() => setSuccess(null), 2000);
       } else {
@@ -528,6 +636,41 @@ function App() {
     const monday = new Date(today.setDate(diff));
     monday.setHours(0, 0, 0, 0);
     setCurrentWeekStart(monday);
+  };
+
+  // Format recurrence for display
+  const formatRecurrence = (recurrence) => {
+    if (!recurrence) return '';
+    
+    const frequencyMap = {
+      daily: 'Daily',
+      weekly: 'Weekly',
+      monthly: 'Monthly',
+      yearly: 'Yearly',
+    };
+    
+    let text = frequencyMap[recurrence.frequency] || recurrence.frequency;
+    
+    if (recurrence.interval > 1) {
+      text = `Every ${recurrence.interval} ${recurrence.frequency === 'daily' ? 'days' :
+              recurrence.frequency === 'weekly' ? 'weeks' :
+              recurrence.frequency === 'monthly' ? 'months' : 'years'}`;
+    }
+    
+    if (recurrence.frequency === 'weekly' && recurrence.daysOfWeek && recurrence.daysOfWeek.length > 0) {
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const days = recurrence.daysOfWeek.map(day => dayNames[day]).join(', ');
+      text += ` on ${days}`;
+    }
+    
+    if (recurrence.count) {
+      text += ` (${recurrence.count} occurrence${recurrence.count > 1 ? 's' : ''})`;
+    } else if (recurrence.endDate) {
+      const endDate = new Date(recurrence.endDate);
+      text += ` until ${endDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
+    }
+    
+    return text;
   };
   
   return (
@@ -704,6 +847,133 @@ function App() {
                     </div>
                   </div>
 
+                  {/* Recurrence Section */}
+                  <div className="recurrence-section">
+                    <div className="form-group">
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          name="isRecurring"
+                          checked={formData.isRecurring}
+                          onChange={handleInputChange}
+                        />
+                        <span>Make this a recurring event</span>
+                      </label>
+                    </div>
+
+                    {formData.isRecurring && (
+                      <div className="recurrence-options">
+                        <div className="form-row">
+                          <div className="form-group">
+                            <label htmlFor="recurrenceFrequency">Frequency *</label>
+                            <select
+                              id="recurrenceFrequency"
+                              name="recurrenceFrequency"
+                              value={formData.recurrenceFrequency}
+                              onChange={handleInputChange}
+                              required
+                            >
+                              <option value="daily">Daily</option>
+                              <option value="weekly">Weekly</option>
+                              <option value="monthly">Monthly</option>
+                              <option value="yearly">Yearly</option>
+                            </select>
+                          </div>
+
+                          <div className="form-group">
+                            <label htmlFor="recurrenceInterval">Repeat Every</label>
+                            <input
+                              type="number"
+                              id="recurrenceInterval"
+                              name="recurrenceInterval"
+                              value={formData.recurrenceInterval}
+                              onChange={handleInputChange}
+                              min="1"
+                              required
+                            />
+                            <span className="interval-label">
+                              {formData.recurrenceFrequency === 'daily' ? 'day(s)' :
+                               formData.recurrenceFrequency === 'weekly' ? 'week(s)' :
+                               formData.recurrenceFrequency === 'monthly' ? 'month(s)' :
+                               'year(s)'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Days of Week for Weekly Recurrence */}
+                        {formData.recurrenceFrequency === 'weekly' && (
+                          <div className="form-group">
+                            <label>Days of Week</label>
+                            <div className="days-of-week">
+                              {[
+                                { value: 0, label: 'Sun' },
+                                { value: 1, label: 'Mon' },
+                                { value: 2, label: 'Tue' },
+                                { value: 3, label: 'Wed' },
+                                { value: 4, label: 'Thu' },
+                                { value: 5, label: 'Fri' },
+                                { value: 6, label: 'Sat' },
+                              ].map((day) => (
+                                <label key={day.value} className="day-checkbox">
+                                  <input
+                                    type="checkbox"
+                                    checked={formData.recurrenceDaysOfWeek.includes(day.value.toString())}
+                                    onChange={() => handleDayOfWeekToggle(day.value)}
+                                  />
+                                  <span>{day.label}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* End Condition */}
+                        <div className="form-group">
+                          <label htmlFor="recurrenceEndType">Ends</label>
+                          <select
+                            id="recurrenceEndType"
+                            name="recurrenceEndType"
+                            value={formData.recurrenceEndType}
+                            onChange={handleInputChange}
+                          >
+                            <option value="never">Never</option>
+                            <option value="count">After</option>
+                            <option value="date">On Date</option>
+                          </select>
+                        </div>
+
+                        {formData.recurrenceEndType === 'count' && (
+                          <div className="form-group">
+                            <label htmlFor="recurrenceCount">Number of Occurrences</label>
+                            <input
+                              type="number"
+                              id="recurrenceCount"
+                              name="recurrenceCount"
+                              value={formData.recurrenceCount}
+                              onChange={handleInputChange}
+                              min="1"
+                              required
+                            />
+                          </div>
+                        )}
+
+                        {formData.recurrenceEndType === 'date' && (
+                          <div className="form-group">
+                            <label htmlFor="recurrenceEndDate">End Date</label>
+                            <input
+                              type="date"
+                              id="recurrenceEndDate"
+                              name="recurrenceEndDate"
+                              value={formData.recurrenceEndDate}
+                              onChange={handleInputChange}
+                              required
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <button type="submit" className="submit-btn" disabled={loading}>
                     {loading ? 'Processing...' : editingEvent ? 'Update Event' : 'Create Event'}
                   </button>
@@ -769,9 +1039,9 @@ function App() {
                               Edit
                             </button>
                             <button
-                              onClick={() => handleDeleteEvent(event.id)}
+                              onClick={() => handleDeleteClick(event.id, event)}
                               className="delete-btn"
-                              title="Delete event"
+                              title={event.recurrence ? "Delete recurring event series" : "Delete event"}
                             >
                               Delete
                             </button>
@@ -791,6 +1061,11 @@ function App() {
                             <strong>End:</strong> {formatDateTime(event.end)}
                           </div>
                         </div>
+                        {event.recurrence && (
+                          <div className="event-recurrence">
+                            <strong>🔄 Recurring:</strong> {formatRecurrence(event.recurrence)}
+                          </div>
+                        )}
                         {event.htmlLink && (
                           <a
                             href={event.htmlLink}
@@ -810,6 +1085,74 @@ function App() {
           </>
         )}
       </main>
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirm && (
+        <div className="modal-overlay" onClick={handleDeleteCancel}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Delete Event</h3>
+              <button 
+                className="modal-close-btn" 
+                onClick={handleDeleteCancel}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              {deleteConfirm.isRecurring ? (
+                <>
+                  <p className="modal-message">
+                    This is a recurring event. Deleting it will remove the entire series. Are you sure?
+                  </p>
+                  <div className="modal-options">
+                    <button
+                      className="modal-btn modal-btn-danger"
+                      onClick={handleDeleteConfirm}
+                      disabled={loading}
+                    >
+                      Delete Entire Series
+                    </button>
+                    <button
+                      className="modal-btn modal-btn-secondary"
+                      onClick={handleDeleteCancel}
+                      disabled={loading}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <p className="modal-hint">
+                    This will delete all occurrences of this recurring event.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="modal-message">
+                    Are you sure you want to delete this event?
+                  </p>
+                  <div className="modal-options">
+                    <button
+                      className="modal-btn modal-btn-danger"
+                      onClick={handleDeleteConfirm}
+                      disabled={loading}
+                    >
+                      Delete Event
+                    </button>
+                    <button
+                      className="modal-btn modal-btn-secondary"
+                      onClick={handleDeleteCancel}
+                      disabled={loading}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
