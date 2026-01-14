@@ -7,6 +7,8 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000
 function App() {
   const [isSignedIn, setIsSignedIn] = useState(false);
   const [userInfo, setUserInfo] = useState(null);
+  const [selectedProvider, setSelectedProvider] = useState('google'); // 'google' or 'outlook'
+  const [showProviderOptions, setShowProviderOptions] = useState(false);
   const [activeTab, setActiveTab] = useState('create'); // 'create', 'list'
   const [events, setEvents] = useState([]);
   const [editingEvent, setEditingEvent] = useState(null);
@@ -22,6 +24,15 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [currentWeekStart, setCurrentWeekStart] = useState(() => {
+    // Initialize to start of current week (Monday)
+    const today = new Date();
+    const day = today.getDay();
+    const diff = today.getDate() - day + (day === 0 ? -6 : 1); // Adjust when day is Sunday
+    const monday = new Date(today.setDate(diff));
+    monday.setHours(0, 0, 0, 0);
+    return monday;
+  });
 
   // Check if user is already signed in (from localStorage)
   useEffect(() => {
@@ -62,12 +73,12 @@ function App() {
     checkAuth();
   }, []);
 
-  // Load events when signed in and on list tab
+  // Load events when signed in and on list tab, or when week changes
   useEffect(() => {
     if (isSignedIn && userInfo && activeTab === 'list') {
       loadEvents();
     }
-  }, [isSignedIn, userInfo, activeTab]);
+  }, [isSignedIn, userInfo, activeTab, currentWeekStart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Auto-dismiss error messages after 3 seconds
   useEffect(() => {
@@ -79,10 +90,16 @@ function App() {
     }
   }, [error]);
 
+  const handleSignInClick = () => {
+    setShowProviderOptions(true);
+    setError(null);
+  };
+
   const handleGoogleSignIn = async () => {
     try {
       setLoading(true);
       setError(null);
+      setSelectedProvider('google');
 
       const { data } = await axios.get(`${API_BASE_URL}/api/auth/google`);
       window.location.href = data.authUrl;
@@ -93,22 +110,44 @@ function App() {
     }
   };
 
-  const handleOAuthCallback = async (code) => {
+  const handleMicrosoftSignIn = async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      setSelectedProvider('outlook');
+
+      const { data } = await axios.get(`${API_BASE_URL}/api/auth/microsoft`);
+      window.location.href = data.authUrl;
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to initiate Microsoft sign-in');
+      console.error('Sign-in error:', err);
+      setLoading(false);
+    }
+  };
+
+  const handleOAuthCallback = async (code, provider = 'google') => {
     try {
       setLoading(true);
       setError(null);
 
-      const { data } = await axios.post(`${API_BASE_URL}/api/auth/google/callback`, {
+      const endpoint = provider === 'outlook' || provider === 'microsoft' || provider === 'teams'
+        ? `${API_BASE_URL}/api/auth/microsoft/callback`
+        : `${API_BASE_URL}/api/auth/google/callback`;
+
+      const { data } = await axios.post(endpoint, {
         code,
       });
 
       if (data.success) {
         setIsSignedIn(true);
         setUserInfo(data.user);
+        setSelectedProvider(provider);
         localStorage.setItem('userInfo', JSON.stringify(data.user));
+        localStorage.setItem('selectedProvider', provider);
       }
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to complete sign-in with Google');
+      const providerName = provider === 'outlook' || provider === 'microsoft' || provider === 'teams' ? 'Microsoft' : 'Google';
+      setError(err.response?.data?.error || `Failed to complete sign-in with ${providerName}`);
       console.error('OAuth callback error:', err);
     } finally {
       setLoading(false);
@@ -118,19 +157,30 @@ function App() {
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
     const code = urlParams.get('code');
+    const state = urlParams.get('state');
     
     if (code) {
-      handleOAuthCallback(code);
+      // Determine provider from state or default to google
+      const provider = state === 'microsoft-oauth-state' ? 'outlook' : 'google';
+      handleOAuthCallback(code, provider);
       window.history.replaceState({}, document.title, window.location.pathname);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Load selected provider from localStorage on mount
+  useEffect(() => {
+    const savedProvider = localStorage.getItem('selectedProvider');
+    if (savedProvider) {
+      setSelectedProvider(savedProvider);
+    }
+  }, []);
 
   const loadEvents = async () => {
     try {
       // Verify authentication before loading events
       try {
         const { data: authCheck } = await axios.get(`${API_BASE_URL}/api/auth/check`, {
-          params: { userId: userInfo.id },
+          params: { userId: userInfo.id, provider: selectedProvider },
         });
         
         if (!authCheck.authenticated) {
@@ -147,11 +197,17 @@ function App() {
 
       setLoading(true);
       setError(null);
+      
+      // Get week range for filtering events
+      const { weekStart, weekEnd } = getWeekRange(currentWeekStart);
+      
       const { data } = await axios.get(`${API_BASE_URL}/api/calendar/events`, {
         params: {
           userId: userInfo.id,
-          provider: 'google',
-          maxResults: 20,
+          provider: selectedProvider,
+          startDate: weekStart.toISOString(),
+          endDate: weekEnd.toISOString(),
+          maxResults: 50, // Increased to ensure we get all events in the week
         },
       });
 
@@ -204,7 +260,7 @@ function App() {
     
     setFormData({
       title: event.title || '',
-      description: event.description || '',
+      description: stripHtml(event.description || ''),
       location: event.location || '',
       startDate: startDate.toISOString().split('T')[0],
       startTime: startDate.toTimeString().slice(0, 5),
@@ -219,15 +275,15 @@ function App() {
     e.preventDefault();
     
     if (!isSignedIn || !userInfo) {
-      setError('Please sign in with Google first');
+      setError('Please sign in first');
       return;
     }
 
     // Verify authentication before submitting
     try {
-      const { data: authCheck } = await axios.get(`${API_BASE_URL}/api/auth/check`, {
-        params: { userId: userInfo.id },
-      });
+        const { data: authCheck } = await axios.get(`${API_BASE_URL}/api/auth/check`, {
+          params: { userId: userInfo.id, provider: selectedProvider },
+        });
       
       if (!authCheck.authenticated) {
         setError('Session expired. Please sign in again.');
@@ -282,7 +338,7 @@ function App() {
           `${API_BASE_URL}/api/calendar/events/${editingEvent.id}`,
           {
             userId: userInfo.id,
-            provider: 'google',
+            provider: selectedProvider,
             ...eventData,
           }
         );
@@ -291,13 +347,13 @@ function App() {
         console.log('📤 Sending event creation request:', {
           userId: userInfo.id,
           userIdType: typeof userInfo.id,
-          provider: 'google',
+          provider: selectedProvider,
           eventData,
         });
         
         response = await axios.post(`${API_BASE_URL}/api/calendar/events`, {
           userId: userInfo.id,
-          provider: 'google',
+          provider: selectedProvider,
           ...eventData,
         });
       }
@@ -359,7 +415,7 @@ function App() {
         {
           data: {
             userId: userInfo.id,
-            provider: 'google',
+            provider: selectedProvider,
           },
         }
       );
@@ -388,7 +444,9 @@ function App() {
       }
       setIsSignedIn(false);
       setUserInfo(null);
+      setSelectedProvider('google');
       localStorage.removeItem('userInfo');
+      localStorage.removeItem('selectedProvider');
       resetForm();
       setEvents([]);
       setActiveTab('create');
@@ -396,7 +454,9 @@ function App() {
       console.error('Sign-out error:', err);
       setIsSignedIn(false);
       setUserInfo(null);
+      setSelectedProvider('google');
       localStorage.removeItem('userInfo');
+      localStorage.removeItem('selectedProvider');
     }
   };
 
@@ -409,6 +469,65 @@ function App() {
       hour: '2-digit',
       minute: '2-digit',
     });
+  };
+
+  // Strip HTML tags from text to prevent HTML from being displayed
+  const stripHtml = (html) => {
+    if (!html || typeof html !== 'string') {
+      return '';
+    }
+    // Create a temporary div element to parse HTML
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    // Get text content (automatically strips HTML)
+    return tmp.textContent || tmp.innerText || '';
+  };
+
+  // Get start and end of week from a given date
+  const getWeekRange = (date) => {
+    const weekStart = new Date(date);
+    const day = weekStart.getDay();
+    const diff = weekStart.getDate() - day + (day === 0 ? -6 : 1); // Adjust when day is Sunday
+    weekStart.setDate(diff);
+    weekStart.setHours(0, 0, 0, 0);
+    
+    const weekEnd = new Date(weekStart);
+    weekEnd.setDate(weekStart.getDate() + 6);
+    weekEnd.setHours(23, 59, 59, 999);
+    
+    return { weekStart, weekEnd };
+  };
+
+  // Format week range for display
+  const formatWeekRange = (weekStart) => {
+    const { weekEnd } = getWeekRange(weekStart);
+    const startStr = weekStart.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    const endStr = weekEnd.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return `${startStr} - ${endStr}`;
+  };
+
+  // Navigate to previous week
+  const goToPreviousWeek = () => {
+    const newWeekStart = new Date(currentWeekStart);
+    newWeekStart.setDate(newWeekStart.getDate() - 7);
+    setCurrentWeekStart(newWeekStart);
+  };
+
+  // Navigate to next week
+  const goToNextWeek = () => {
+    const newWeekStart = new Date(currentWeekStart);
+    newWeekStart.setDate(newWeekStart.getDate() + 7);
+    setCurrentWeekStart(newWeekStart);
+  };
+
+  // Navigate to current week
+  const goToCurrentWeek = () => {
+    const today = new Date();
+    const day = today.getDay();
+    const diff = today.getDate() - day + (day === 0 ? -6 : 1);
+    const monday = new Date(today.setDate(diff));
+    monday.setHours(0, 0, 0, 0);
+    setCurrentWeekStart(monday);
   };
   
   return (
@@ -428,15 +547,34 @@ function App() {
       <main className="main-content">
         {!isSignedIn ? (
           <div className="sign-in-section">
-            <h2>Sign in with Google</h2>
+            <h2>Sign in to Calendar</h2>
             <p>Please sign in to manage your calendar events</p>
-            <button 
-              onClick={handleGoogleSignIn} 
-              className="google-signin-btn"
-              disabled={loading}
-            >
-              {loading ? 'Connecting...' : 'Sign in with Google'}
-            </button>
+            {!showProviderOptions ? (
+              <button 
+                onClick={handleSignInClick} 
+                className="sign-in-main-btn"
+                disabled={loading}
+              >
+                Sign in to Calendar
+              </button>
+            ) : (
+              <div className="sign-in-buttons">
+                <button 
+                  onClick={handleGoogleSignIn} 
+                  className="google-signin-btn"
+                  disabled={loading}
+                >
+                  {loading && selectedProvider === 'google' ? 'Connecting...' : 'Continue with Google'}
+                </button>
+                <button 
+                  onClick={handleMicrosoftSignIn} 
+                  className="microsoft-signin-btn"
+                  disabled={loading}
+                >
+                  {loading && selectedProvider === 'outlook' ? 'Connecting...' : 'Continue with Microsoft'}
+                </button>
+              </div>
+            )}
             {error && <div className="error-message">{error}</div>}
           </div>
         ) : (
@@ -578,6 +716,35 @@ function App() {
               <div className="events-section">
                 <div className="events-header">
                   <h2>My Calendar Events</h2>
+                  <div className="week-navigation">
+                    <button 
+                      onClick={goToPreviousWeek} 
+                      className="week-nav-btn" 
+                      disabled={loading}
+                      title="Previous Week"
+                    >
+                      ←
+                    </button>
+                    <div className="week-range">
+                      <span className="week-range-text">{formatWeekRange(currentWeekStart)}</span>
+                      <button 
+                        onClick={goToCurrentWeek} 
+                        className="current-week-btn"
+                        disabled={loading}
+                        title="Go to Current Week"
+                      >
+                        Today
+                      </button>
+                    </div>
+                    <button 
+                      onClick={goToNextWeek} 
+                      className="week-nav-btn" 
+                      disabled={loading}
+                      title="Next Week"
+                    >
+                      →
+                    </button>
+                  </div>
                   <button onClick={loadEvents} className="refresh-btn" disabled={loading}>
                     {loading ? 'Loading...' : 'Refresh'}
                   </button>
@@ -611,7 +778,7 @@ function App() {
                           </div>
                         </div>
                         {event.description && (
-                          <p className="event-description">{event.description}</p>
+                          <p className="event-description">{stripHtml(event.description)}</p>
                         )}
                         {event.location && (
                           <p className="event-location">📍 {event.location}</p>
@@ -631,7 +798,7 @@ function App() {
                             rel="noopener noreferrer"
                             className="view-calendar-link"
                           >
-                            View in Google Calendar →
+                            View in Calendar →
                           </a>
                         )}
                       </div>
